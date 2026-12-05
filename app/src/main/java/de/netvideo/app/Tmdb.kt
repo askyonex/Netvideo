@@ -19,6 +19,7 @@ data class Title(
     val poster: String?,
     val backdrop: String?,
     val services: List<Service> = emptyList(),
+    val providersLoaded: Boolean = false,
 ) {
     val key: String get() = "$type-$id"
     fun posterUrl(size: String) = poster?.let { "https://image.tmdb.org/t/p/$size$it" }
@@ -47,8 +48,8 @@ object Tmdb {
             }
         }
 
-    private fun parse(o: JSONObject): Title? {
-        val type = o.str("media_type") ?: return null
+    private fun parse(o: JSONObject, defaultType: String? = null): Title? {
+        val type = o.str("media_type") ?: defaultType ?: return null
         if (type != "movie" && type != "tv") return null
         val name = o.str("title") ?: o.str("name") ?: return null
         val date = o.str("release_date") ?: o.str("first_air_date") ?: ""
@@ -78,13 +79,33 @@ object Tmdb {
     /** Holt für jeden Titel, bei welchen deiner Dienste er im Abo läuft. */
     suspend fun withServices(list: List<Title>): List<Title> = coroutineScope {
         list.map { t ->
-            async { t.copy(services = runCatching { providers(t) }.getOrDefault(emptyList())) }
+            async { t.copy(services = runCatching { providers(t) }.getOrDefault(emptyList()), providersLoaded = true) }
         }.map { it.await() }
     }
 
-    private fun parseList(r: JSONObject): List<Title> {
+    private fun parseList(r: JSONObject, defaultType: String? = null): List<Title> {
         val arr = r.optJSONArray("results") ?: return emptyList()
-        return (0 until arr.length()).mapNotNull { parse(arr.getJSONObject(it)) }
+        return (0 until arr.length()).mapNotNull { parse(arr.getJSONObject(it), defaultType) }
+    }
+
+    /** Beliebteste Titel eines Dienstes in Deutschland (Filme und Serien gemischt). */
+    suspend fun discover(service: Service): List<Title> = coroutineScope {
+        val params = mapOf(
+            "with_watch_providers" to service.providerIds.joinToString("|"),
+            "watch_region" to REGION,
+            "with_watch_monetization_types" to "flatrate",
+            "sort_by" to "popularity.desc",
+        )
+        val movies = async { runCatching { parseList(get("/discover/movie", params), "movie") }.getOrDefault(emptyList()) }
+        val shows = async { runCatching { parseList(get("/discover/tv", params), "tv") }.getOrDefault(emptyList()) }
+        val m = movies.await().take(12)
+        val s = shows.await().take(12)
+        val out = mutableListOf<Title>()
+        for (i in 0 until maxOf(m.size, s.size)) {
+            m.getOrNull(i)?.let { out.add(it) }
+            s.getOrNull(i)?.let { out.add(it) }
+        }
+        out.map { it.copy(services = listOf(service), providersLoaded = true) }
     }
 
     suspend fun trending(): List<Title> {
